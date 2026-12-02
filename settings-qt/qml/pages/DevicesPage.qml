@@ -3,7 +3,7 @@ import QtQuick.Layouts
 import "../components"
 
 // Devices: what is connected to this computer and how it is doing (link,
-// battery), the MX Keys S (found even before its support is on; backlight
+// battery), a Logitech keyboard (found even before its support is on; backlight
 // mode, level and stay-on time read back from the keyboard), battery alerts,
 // About this mouse (unit id, firmware, features, its own settings) and the
 // Advanced generic-mode switch behind a confirmation.
@@ -44,10 +44,35 @@ Item {
                         battery: 0, charging: false, sleeping: false, pending: true,
                         lastBattery: 0, backlight: { ok: false } })
     readonly property var bl: kb.backlight || { ok: false }
+    readonly property var automaticKeyboard: {
+        if (kb.targetId || !kb.activeReceiver || !kb.activeSlot) return null
+        for (const receiver of Backend.receivers || []) {
+            if (receiver.path !== kb.activeReceiver) continue
+            const device = receiver.devices.find(device => device.slot === kb.activeSlot && device.kind === "keyboard")
+            if (device) return device
+        }
+        return null
+    }
+    readonly property bool mechanicalKeyboard: kb.targetId ? kb.targetWpid === 0xB366
+                                                           : !!automaticKeyboard && automaticKeyboard.wpid === "B366"
+    readonly property bool keysSKeyboard: kb.targetId ? kb.targetWpid === 0xB378
+                                                      : !!automaticKeyboard && automaticKeyboard.wpid === "B378"
+    readonly property string keyboardName: kb.targetName || (mechanicalKeyboard ? "MX Mechanical"
+                                                         : (automaticKeyboard && automaticKeyboard.name) || qsTr("Logitech keyboard"))
+    readonly property bool keyboardBusy: !!kb.pending || !!kb.switching
+    readonly property bool showBacklightMode: kb.enabled && bl.ok && bl.autoSupported && bl.manualSupported
+    readonly property bool showBacklightBrightness: kb.enabled && bl.ok && bl.brightnessSupported
+    readonly property bool showBacklightDurations: kb.enabled && bl.ok && bl.durationsSupported
     function reloadKeyboard() { kb = Object.assign({}, kb, { pending: true }); Backend.requestKeyboardInfo() }
     // The daemon needs a moment to reload config and reach the keyboard
     // after the support switch flips.
     Timer { id: kbReload; interval: 1200; onTriggered: page.reloadKeyboard() }
+    // Some Bolt reconnects and lighting changes do not send a usable event.
+    Timer {
+        interval: 3000; repeat: true
+        running: page.visible && page.service && page.kb.enabled
+        onTriggered: Backend.refreshKeyboardLive()
+    }
 
     // ---- refresh ----
     property bool refreshing: false
@@ -67,6 +92,7 @@ Item {
         refreshGiveUp.restart()
         now = Date.now() / 1000
         Backend.refreshDevices()
+        Backend.refreshReceivers()
         reloadKeyboard()
     }
 
@@ -345,22 +371,25 @@ Item {
                     }
 
                     // keyboard
-                    Divider { visible: page.primed && (page.kb.present || page.kb.enabled) }
+                    Divider { visible: kbRow.visible }
                     Item {
                         id: kbRow
-                        visible: page.primed && (page.kb.present || page.kb.enabled)
+                        visible: page.primed && (page.kb.present || page.kb.enabled
+                                 || !!page.kb.targetId || !!page.kb.reloadFailed)
                         width: parent.width; height: kbRowLay.implicitHeight + 12
                         activeFocusOnTab: true
                         readonly property bool awake: page.kb.present && page.kb.enabled && !page.kb.sleeping && !page.kb.pending
                         readonly property string state: {
                             if (page.kb.pending) return qsTr("Checking…")
-                            if (!page.kb.enabled) return qsTr("Found. Turn on its support to see its battery and backlight")
+                            if (page.kb.reloadFailed) return qsTr("The keyboard selection could not be applied")
+                            if (page.kb.targetId && !page.kb.present) return qsTr("The selected keyboard is unavailable")
                             if (!page.kb.present) return qsTr("Not found. Connect it with its Bolt or Unifying receiver")
+                            if (!page.kb.enabled) return qsTr("Found. Turn on its support to see its battery and backlight")
                             if (page.kb.sleeping) return qsTr("Asleep. Press any key to wake it")
                             return qsTr("Awake")
                         }
                         Accessible.role: Accessible.ListItem
-                        Accessible.name: qsTr("MX Keys S") + ". " + state
+                        Accessible.name: page.keyboardName + ". " + state
                         FocusHalo { active: kbRow.activeFocus; radius: Theme.radiusCtl }
                         RowLayout {
                             id: kbRowLay
@@ -368,12 +397,15 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             spacing: Theme.gapL
                             Item {
-                                Layout.preferredWidth: 104; Layout.preferredHeight: 56
+                                Layout.preferredWidth: 104
+                                Layout.preferredHeight: 56
                                 Image {
                                     anchors.centerIn: parent
-                                    source: assetsDir + "/devices/mx_keys_s.png"
-                                    sourceSize.width: 208; sourceSize.height: 82
-                                    width: 104; height: 41
+                                    source: page.mechanicalKeyboard ? assetsDir + "/devices/mx_mechanical.png"
+                                          : page.keysSKeyboard ? assetsDir + "/devices/mx_keys_s.png"
+                                          : page._ic + "keyboard"
+                                    width: page.mechanicalKeyboard || page.keysSKeyboard ? 104 : 32
+                                    height: page.mechanicalKeyboard ? 48 : page.keysSKeyboard ? 41 : 32
                                     fillMode: Image.PreserveAspectFit; smooth: true; asynchronous: true
                                     opacity: kbRow.awake ? 1 : 0.45
                                     Behavior on opacity { NumberAnimation { duration: Theme.dMed } }
@@ -382,7 +414,7 @@ Item {
                             ColumnLayout {
                                 Layout.fillWidth: true; spacing: 6
                                 Text {
-                                    text: qsTr("MX Keys S")
+                                    text: page.keyboardName
                                     color: page.kb.present ? Theme.textPrimary : Theme.textMuted
                                     font.family: Theme.fontUI; font.pixelSize: Theme.fsH3; font.weight: Font.DemiBold
                                 }
@@ -399,7 +431,8 @@ Item {
                                 onClicked: { Backend.set("keyboard.mx_keys.enabled", true); kbReload.restart() }
                             }
                             PrimaryButton {
-                                visible: !page.kb.pending && page.kb.enabled && (page.kb.sleeping || !page.kb.present)
+                                visible: !page.keyboardBusy && (page.kb.reloadFailed
+                                         || (page.kb.enabled && (page.kb.sleeping || !page.kb.present)))
                                 text: qsTr("Check again"); ghost: true
                                 onClicked: page.reloadKeyboard()
                             }
@@ -430,24 +463,44 @@ Item {
                     CardHeader {
                         width: parent.width
                         title: qsTr("Keyboard")
-                        subtitle: qsTr("Logitech MX Keys S over its receiver")
+                        subtitle: qsTr("Battery and backlight for a Logitech keyboard connected through its receiver")
                         icon: page._ic + "keyboard"
                         Badge { text: qsTr("Beta") }
                     }
                     Divider {}
                     SettingRow {
-                        label: qsTr("MX Keys S support")
+                        visible: !!page.kb.selectionSupported || !!page.kb.targetId
+                        label: qsTr("Keyboard to manage")
+                        desc: page.kb.reloadFailed ? qsTr("Check again to apply the saved selection")
+                              : !page.kb.selectionSupported ? qsTr("Keyboard selection requires a newer background service")
+                              : qsTr("Choose a keyboard paired with Logi Bolt")
+                        ComboBox {
+                            width: 220
+                            accessibleName: qsTr("Keyboard to manage")
+                            enabled: !!page.kb.selectionSupported && !page.keyboardBusy
+                            model: (page.kb.targets || []).map(row => ({ id: row.id, name: row.label || row.name }))
+                            currentId: page.kb.targetId || ""
+                            onActivated2: (id) => {
+                                currentId = Qt.binding(() => page.kb.targetId || "")
+                                Backend.setKeyboardTarget(id)
+                            }
+                        }
+                    }
+                    Divider { visible: !!page.kb.selectionSupported || !!page.kb.targetId }
+                    SettingRow {
+                        label: qsTr("Logitech keyboard support")
                         desc: qsTr("Battery, backlight and moving with the mouse between computers")
                         Toggle {
-                            accessibleName: qsTr("MX Keys S support")
+                            accessibleName: qsTr("Logitech keyboard support")
+                            enabled: !page.keyboardBusy && !page.kb.reloadFailed
                             checked: page.kb.enabled
                             onToggled: (v) => { Backend.set("keyboard.mx_keys.enabled", v); kbReload.restart() }
                         }
                     }
                     // Backlight read back from the keyboard.
-                    Divider { visible: page.kb.enabled && page.bl.ok }
+                    Divider { visible: page.showBacklightMode }
                     SettingRow {
-                        visible: page.kb.enabled && page.bl.ok && page.bl.autoSupported
+                        visible: page.showBacklightMode
                         label: qsTr("Backlight")
                         desc: page.bl.mode === 3
                               ? qsTr("Manual: the brightness below stays as you set it")
@@ -455,21 +508,23 @@ Item {
                                                    : qsTr("Automatic: the light sensor sets the brightness")
                         SegmentedControl {
                             width: 220
+                            enabled: !page.keyboardBusy
                             accessibleName: qsTr("Backlight")
                             model: [{ id: "auto", name: qsTr("Automatic") }, { id: "manual", name: qsTr("Manual") }]
                             currentId: page.bl.mode === 3 ? "manual" : "auto"
                             onActivated: (id) => Backend.setKeyboardBacklightAuto(id === "auto")
                         }
                     }
-                    Divider { visible: page.kb.enabled && page.bl.ok && page.bl.autoSupported }
+                    Divider { visible: page.showBacklightBrightness }
                     SettingRow {
-                        visible: page.kb.enabled && page.bl.ok
+                        visible: page.showBacklightBrightness
                         label: qsTr("Brightness")
                         desc: page.bl.mode === 3 || !page.bl.autoSupported
                               ? qsTr("Level %1 of %2. 0 turns the backlight off").arg(page.bl.level).arg(page.bl.levels - 1)
                               : qsTr("Lit at level %1 of %2 right now. Moving the slider switches to Manual").arg(page.bl.level).arg(page.bl.levels - 1)
                         Slider {
                             width: 220
+                            enabled: !page.keyboardBusy
                             from: 0; to: Math.max(1, (page.bl.levels || 8) - 1); stepSize: 1
                             showValue: true
                             accessibleName: qsTr("Backlight brightness")
@@ -477,26 +532,45 @@ Item {
                             onCommitted: (v) => Backend.setKeyboardBacklight(Math.round(v * 100 / Math.max(1, page.bl.levels - 1)))
                         }
                     }
-                    Divider { visible: page.kb.enabled && page.bl.ok }
+                    Divider { visible: page.showBacklightDurations }
                     SettingRow {
-                        visible: page.kb.enabled && page.bl.ok
+                        visible: page.showBacklightDurations
                         label: qsTr("Stay on for")
                         desc: qsTr("After your hands leave the keys")
                         ComboBox {
                             width: 180
+                            enabled: !page.keyboardBusy
                             accessibleName: qsTr("Backlight stays on for")
                             model: Backend.backlightDurations(page.bl.away || 0)
                             currentId: String(page.bl.away || 0)
-                            onActivated2: (id) => Backend.setKeyboardBacklightDuration(parseInt(id), 0)
+                            onActivated2: (id) => {
+                                if (page.kb.selectionSupported) Backend.setKeyboardBacklightDelays(parseInt(id), 0, 0)
+                                else Backend.setKeyboardBacklightDuration(parseInt(id), 0)
+                            }
                         }
                     }
-                    Divider { visible: page.kb.enabled && page.bl.ok }
+                    Divider { visible: page.showBacklightDurations && page.kb.selectionSupported }
                     SettingRow {
-                        visible: page.kb.enabled && page.bl.ok
+                        visible: page.showBacklightDurations && page.kb.selectionSupported
+                        label: qsTr("With hands near, stay on for")
+                        desc: qsTr("When your hands are near the keyboard")
+                        ComboBox {
+                            width: 180
+                            enabled: !page.keyboardBusy
+                            accessibleName: qsTr("Backlight stays on with hands near")
+                            model: Backend.backlightDurations(page.bl.near || 0)
+                            currentId: String(page.bl.near || 0)
+                            onActivated2: (id) => Backend.setKeyboardBacklightDelays(0, parseInt(id), 0)
+                        }
+                    }
+                    Divider { visible: page.showBacklightDurations }
+                    SettingRow {
+                        visible: page.showBacklightDurations
                         label: qsTr("On a cable, stay on for")
                         desc: qsTr("While the keyboard charges over USB")
                         ComboBox {
                             width: 180
+                            enabled: !page.keyboardBusy
                             accessibleName: qsTr("Backlight stays on while charging for")
                             model: Backend.backlightDurations(page.bl.powered || 0)
                             currentId: String(page.bl.powered || 0)
@@ -505,11 +579,13 @@ Item {
                     }
                     // Not readable: say why and how to fix it.
                     Text {
-                        visible: page.kb.enabled && !page.kb.pending && !page.bl.ok
+                        visible: page.kb.enabled && !page.keyboardBusy && !page.bl.ok && !page.kb.reloadFailed
                         width: parent.width; wrapMode: Text.WordWrap
-                        text: !page.kb.present
-                              ? qsTr("No MX Keys S found. Pair it with a Bolt or Unifying receiver on this computer; a keyboard on Bluetooth only is not supported yet.")
-                              : qsTr("The keyboard is asleep. Press any key, then Check again above to read its backlight.")
+                        text: !page.kb.present ? (page.kb.targetId
+                              ? qsTr("Connect the Bolt receiver and check that the selected keyboard is still paired.")
+                              : qsTr("Pair a Logitech keyboard with a Bolt or Unifying receiver on this computer."))
+                              : page.kb.sleeping ? qsTr("The keyboard is asleep. Press any key, then Check again above.")
+                              : qsTr("Backlight settings are unavailable for this keyboard.")
                         color: Theme.textMuted
                         font.family: Theme.fontUI; font.pixelSize: Theme.fsSmall
                     }
@@ -557,7 +633,7 @@ Item {
                     SettingRow {
                         label: qsTr("Keyboard")
                         desc: page.kb.enabled ? qsTr("Checked each time the keyboard wakes up")
-                                              : qsTr("Turn on MX Keys S support first")
+                                              : qsTr("Turn on Logitech keyboard support first")
                         Toggle {
                             accessibleName: qsTr("Battery alert for the keyboard")
                             enabled: page.kb.enabled

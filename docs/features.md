@@ -452,18 +452,21 @@ displays through the separate `mx-keypad` protocol crate.
 
 ## MX Keys S (beta)
 
-Opt-in, off by default, and nothing in this path touches a mouse-only
-install. With the keyboard's support turned on in **Settings → Devices** the
-daemon reads its battery over HID++ (shown live with a low-battery alert),
-reads and sets the **backlight** (Automatic or Manual, the level, and how long
-it stays on, on battery and on a cable), and follows **Easy-Switch** both ways
+In **Settings → Devices**, select an MX Keys S or MX Mechanical paired with
+Logi Bolt and turn on **Logitech keyboard support**. **Automatic** uses the
+first compatible keyboard that responds. If that keyboard stops responding,
+the daemon tries another slot. The receiver can report pairing while the
+keyboard sleeps. Press a key to wake it and read its battery and backlight
+settings.
+
+Backlight modes depend on the device's capabilities. Level and stay-on
+controls require a compatible BACKLIGHT2 v3 or later firmware. The daemon
+also follows **Easy-Switch** both ways on compatible hardware
 when "Mouse and keyboard move together" is on: switching the mouse takes the
 keyboard along (matched by computer name, a sleeping keyboard follows when it
 wakes), and an Easy-Switch key on the keyboard takes the mouse. A
 `keyboard.remap` table rewrites keys on the first physical keyboard (CapsLock
-to Ctrl and friends) through a virtual keyboard. Presence is read from the
-receiver's pairing table, so the keyboard shows up even while its radio
-sleeps.
+to Ctrl and friends) through a virtual keyboard.
 
 ## Gaming Mode + Macros
 

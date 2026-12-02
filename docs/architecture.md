@@ -199,6 +199,9 @@ Keypad, keyboard and other devices:
 | `SetKeypadKeyImage` / `ClearKeypadKeyImage` | `(y page, y key, s path)` / `(y page, y key)` | Paint one key live from a script: a 118 x 118 baseline JPEG, at most 64 KB. Runtime only; clear gives the key its plate back. Example: `gdbus call --session --dest org.kde.juhradialmx --object-path /org/kde/juhradialmx/Daemon --method org.kde.juhradialmx.Daemon.SetKeypadKeyImage 0 5 ~/status.jpg` |
 | `GetScrollForce` / `SetScrollForce` | `(b supported, y %, y default %)` / `(y %) -> b` | Ratchet force, SmartShift Enhanced `0x2111` tunable torque. |
 | `ListReceivers` | `a(ssa(yyqss))` | Bolt and Unifying receivers with slot, kind, wireless PID, name and role (this mouse / keyboard). Read-only. |
+| `ListKeyboardTargets` | `a(syqs)` | Bolt keyboards with receiver ID, slot, wireless PID and name. Includes sleeping keyboards. |
+| `GetKeyboardActiveSlot` | `(s, y)` | Receiver device path and slot used by the live HID++ connection. Empty path and zero if no receiver slot is active. |
+| `GetKeyboardBacklightCapabilities` | `(b, b, b)` | Manual mode, level and duration controls supported by the active keyboard. |
 | `ModifiersHeld` | `as` | Modifier keys held right now (Flow "Hold Ctrl to cross"). |
 | `TryAppProfile` / `StopAppProfileTrial` | `(s class, u seconds) -> b` / `() -> b` | App profiles "Try now": act as if that app were in front for up to 300 s. |
 

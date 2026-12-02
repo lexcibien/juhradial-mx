@@ -34,7 +34,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use tokio::sync::Notify;
 
-use crate::config::SharedConfig;
+use crate::config::{KeyboardTarget, MxKeysConfig, SharedConfig};
 
 // ============================================================================
 // MX Keys S HID++ manager (battery + backlight)
@@ -46,10 +46,23 @@ use crate::config::SharedConfig;
 /// acts on explicit D-Bus calls, so a global avoids threading a new field
 /// through the D-Bus service constructors (keeping the mouse wiring untouched).
 static KEYBOARD_MANAGER: OnceLock<Mutex<KeyboardManager>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static KEYBOARD_SESSION_CHANGED: Notify = Notify::const_new();
 
 /// Access the shared MX Keys S keyboard manager (created on first use).
 pub fn manager() -> &'static Mutex<KeyboardManager> {
     KEYBOARD_MANAGER.get_or_init(|| Mutex::new(KeyboardManager::new()))
+}
+
+/// Apply the HID++ configuration before serving requests for the new target.
+pub fn configure(config: &MxKeysConfig) {
+    if let Ok(mut keyboard) = manager().lock() {
+        if keyboard.apply_config(config) {
+            crate::easy_switch::reset_keyboard(keyboard.generation);
+            #[cfg(target_os = "linux")]
+            KEYBOARD_SESSION_CHANGED.notify_one();
+        }
+    }
 }
 
 /// HID++ wrapper for an MX Keys S keyboard (battery + backlight). BETA.
@@ -59,6 +72,9 @@ pub fn manager() -> &'static Mutex<KeyboardManager> {
 /// no keyboard is present, so nothing here can panic on a mouse-only system.
 pub struct KeyboardManager {
     device: Option<HidppDevice>,
+    target: Option<KeyboardTarget>,
+    enabled: bool,
+    generation: u64,
     /// Cached receiver pairing-table presence (see [`keyboard_paired`]): each
     /// probe costs a ~0.5s receiver exchange, and the settings UI may poll.
     paired_cache: Option<(bool, std::time::Instant)>,
@@ -90,11 +106,41 @@ impl KeyboardManager {
     pub fn new() -> Self {
         Self {
             device: None,
+            target: None,
+            enabled: false,
+            generation: 0,
             paired_cache: None,
             last_connect_fail: None,
             asleep_until: None,
             slot: None,
         }
+    }
+
+    fn apply_config(&mut self, config: &MxKeysConfig) -> bool {
+        if self.enabled == config.enabled && self.target == config.target {
+            return false;
+        }
+        self.generation += 1;
+        self.enabled = config.enabled;
+        self.target.clone_from(&config.target);
+        self.reset_connection();
+        true
+    }
+
+    fn reset_connection(&mut self) {
+        self.device = None;
+        self.slot = None;
+        self.paired_cache = None;
+        self.mark_awake();
+    }
+
+    pub fn session_is_current(&self, generation: u64) -> bool {
+        self.enabled && self.generation == generation
+    }
+
+    pub fn session_is_paired(&self, generation: u64) -> bool {
+        self.session_is_current(generation)
+            && self.target.as_ref().is_none_or(|target| HidppDevice::find_keyboard_target(target).is_some())
     }
 
     /// Whether a keyboard is PAIRED to a connected receiver.
@@ -115,7 +161,7 @@ impl KeyboardManager {
     }
 
     fn paired(&mut self, announce: bool) -> bool {
-        if self.device.is_some() {
+        if self.target.is_none() && self.device.is_some() {
             return true;
         }
         if let Some((paired, at)) = self.paired_cache {
@@ -130,17 +176,15 @@ impl KeyboardManager {
         // the receiver busy (seen live after a restart with every device
         // asleep). Negatives get only a short TTL so a newly-paired keyboard
         // still shows up quickly.
-        let found = HidppDevice::find_paired_keyboard_passive().or_else(|| {
-            if announce {
-                (0..2).find_map(|_| HidppDevice::find_paired_keyboard())
-            } else {
-                None
-            }
-        });
+        let found = if let Some(target) = &self.target {
+            HidppDevice::find_keyboard_target(target)
+        } else {
+            HidppDevice::find_paired_keyboard_passive().or_else(|| {
+                announce.then(|| (0..2).find_map(|_| HidppDevice::find_paired_keyboard())).flatten()
+            })
+        };
         let paired = found.is_some();
-        if found.is_some() {
-            self.slot = found;
-        }
+        self.slot = found;
         self.paired_cache = Some((paired, std::time::Instant::now()));
         paired
     }
@@ -149,16 +193,39 @@ impl KeyboardManager {
     /// pairing tables when nothing is known yet. `None` for a keyboard on a
     /// direct link (USB cable, Bluetooth), which sends no receiver notices.
     pub fn receiver_slot(&mut self) -> Option<(std::path::PathBuf, u8)> {
-        if let Some(device) = self.device.as_ref() {
-            if device.device_index() == 0xFF {
-                return None;
-            }
-            return Some((device.device_path().to_path_buf(), device.device_index()));
+        if self.target.is_some() {
+            self.keyboard_detected();
+            return self.slot.clone();
+        }
+        if self.device.is_some() {
+            return self.active_receiver_slot();
         }
         if self.slot.is_none() {
             self.keyboard_paired();
         }
         self.slot.clone()
+    }
+
+    pub fn active_receiver_slot(&self) -> Option<(std::path::PathBuf, u8)> {
+        let device = self.device.as_ref()?;
+        (device.device_index() != 0xFF)
+            .then(|| (device.device_path().to_path_buf(), device.device_index()))
+    }
+
+    fn set_connected_device(&mut self, device: HidppDevice) {
+        if self.target.is_none() {
+            let previous = self.active_receiver_slot().or_else(|| self.slot.clone());
+            if previous.is_some_and(|(path, index)| path != device.device_path() || index != device.device_index()) {
+                self.generation += 1;
+                crate::easy_switch::reset_keyboard(self.generation);
+            }
+        }
+        self.device = Some(device);
+        self.mark_awake();
+        if self.target.is_none() {
+            #[cfg(target_os = "linux")]
+            KEYBOARD_SESSION_CHANGED.notify_one();
+        }
     }
 
     /// The receiver just reported the keyboard's link up: forget the cached
@@ -171,18 +238,27 @@ impl KeyboardManager {
     /// Connect to a keyboard if not already connected. Returns whether a device
     /// is now available.
     fn ensure_connected(&mut self) -> bool {
+        if let (Some(target), Some(device)) = (&self.target, &mut self.device) {
+            if !device.verifies_keyboard_target(target) {
+                self.reset_connection();
+            }
+        }
         if self.device.is_none() {
             if let Some(at) = self.last_connect_fail {
                 if at.elapsed() < CONNECT_RETRY_BACKOFF {
                     return false;
                 }
             }
-            self.device = HidppDevice::open_keyboard();
-            self.last_connect_fail = if self.device.is_none() {
-                Some(std::time::Instant::now())
+            let device = if let Some(target) = &self.target {
+                HidppDevice::open_keyboard_target(target)
             } else {
-                None
+                HidppDevice::open_keyboard()
             };
+            if let Some(device) = device {
+                self.set_connected_device(device);
+            } else {
+                self.last_connect_fail = Some(std::time::Instant::now());
+            }
         }
         self.device.is_some()
     }
@@ -217,7 +293,7 @@ impl KeyboardManager {
 
     /// Send the keyboard to another computer (CHANGE_HOST).
     pub fn set_current_host(&mut self, slot: u8) -> Result<(), String> {
-        if !self.ensure_connected() {
+        if !self.enabled || !self.ensure_connected() {
             return Err("keyboard not connected".to_string());
         }
         self.device
@@ -241,6 +317,17 @@ impl KeyboardManager {
                 Some(v)
             }
             Err(e) => {
+                // Automatic mode may have attached to a different paired
+                // keyboard. Give another slot a chance before reporting sleep.
+                if self.target.is_none() {
+                    let current = self.device.as_ref()?;
+                    if let Some(mut alternate) = current.open_other_keyboard() {
+                        if let Ok(battery) = alternate.query_battery() {
+                            self.set_connected_device(alternate);
+                            return Some(battery);
+                        }
+                    }
+                }
                 if self.device.as_ref().is_some_and(|d| d.link_parked()) {
                     // Paired but its radio is parked (idle, or on another
                     // Easy-Switch host). Keep the connection: dropping it made
@@ -297,7 +384,7 @@ impl KeyboardManager {
         what: &str,
         write: impl FnOnce(&mut HidppDevice) -> Result<(), crate::hidpp::HapticError>,
     ) -> bool {
-        if !self.ensure_connected() {
+        if !self.enabled || !self.ensure_connected() {
             return false;
         }
         let Some(device) = self.device.as_mut() else {
@@ -551,15 +638,25 @@ async fn run_link_watcher_linux(config: SharedConfig, connection: zbus::Connecti
     use std::sync::atomic::{AtomicBool, Ordering};
     loop {
         if !mx_keys_enabled(&config) {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                _ = KEYBOARD_SESSION_CHANGED.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
             continue;
         }
-        let slot = tokio::task::spawn_blocking(|| manager().lock().ok().and_then(|mut m| m.receiver_slot()))
+        let slot = tokio::task::spawn_blocking(|| {
+            let mut keyboard = manager().lock().ok()?;
+            let (path, index) = keyboard.receiver_slot()?;
+            Some((path, index, keyboard.generation))
+        })
             .await
             .ok()
             .flatten();
-        let Some((path, index)) = slot else {
-            tokio::time::sleep(Duration::from_secs(30)).await;
+        let Some((path, index, generation)) = slot else {
+            tokio::select! {
+                _ = KEYBOARD_SESSION_CHANGED.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
             continue;
         };
         tracing::info!(path = %path.display(), index, "Watching the keyboard's receiver for link-up");
@@ -567,43 +664,71 @@ async fn run_link_watcher_linux(config: SharedConfig, connection: zbus::Connecti
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LinkEvent>();
         let stop = Arc::new(AtomicBool::new(false));
         let indices = Arc::new(EventIndices::default());
-        learn_keyboard(&indices).await;
+        learn_keyboard(generation, &indices).await;
+        if !session_is_current(generation) {
+            continue;
+        }
         let reader_stop = stop.clone();
         let reader_indices = indices.clone();
-        let reader = tokio::task::spawn_blocking(move || watch_for_link_up(&path, index, &tx, &reader_stop, &reader_indices));
-        loop {
+        let reader_path = path.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            watch_for_link_up(&reader_path, index, &tx, &reader_stop, &reader_indices)
+        });
+        let receiver_lost = loop {
             tokio::select! {
+                _ = KEYBOARD_SESSION_CHANGED.notified() => {
+                    let keep_watching = manager().lock().is_ok_and(|keyboard| {
+                        keyboard.session_is_current(generation)
+                            && keyboard.active_receiver_slot().is_none_or(|(active, slot)| active == path && slot == index)
+                    });
+                    if !keep_watching {
+                        break false;
+                    }
+                }
                 event = rx.recv() => match event {
-                    Some(LinkEvent::Up) => {
-                        announce_keyboard_battery(&connection).await;
-                        learn_keyboard(&indices).await;
+                    Some(LinkEvent::Up) if session_is_current(generation) => {
+                        announce_keyboard_battery(generation, &connection).await;
+                        learn_keyboard(generation, &indices).await;
                         // Link-ups that queued while this read ran (a first
                         // connect can take seconds) are answered by it; the
                         // other events that queued still count, in order.
                         while let Ok(queued) = rx.try_recv() {
                             if queued != LinkEvent::Up {
-                                keyboard_event(queued, &connection).await;
+                                keyboard_event(generation, queued, &connection).await;
                             }
                         }
                     }
-                    Some(other) => keyboard_event(other, &connection).await,
-                    None => break,
+                    Some(other) => keyboard_event(generation, other, &connection).await,
+                    None => break true,
                 },
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                    if !mx_keys_enabled(&config) {
-                        stop.store(true, Ordering::Relaxed);
-                    }
+            }
+        };
+        stop.store(true, Ordering::Relaxed);
+        let _ = reader.await;
+        if receiver_lost {
+            if let Ok(mut keyboard) = manager().lock() {
+                if keyboard.session_is_current(generation)
+                    && keyboard.active_receiver_slot().is_none_or(|(active, slot)| active == path && slot == index)
+                {
+                    keyboard.reset_connection();
                 }
             }
         }
-        let _ = reader.await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        if receiver_lost && session_is_current(generation) {
+            tokio::select! {
+                _ = KEYBOARD_SESSION_CHANGED.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
     }
 }
 
 /// A backlight change or an Easy-Switch key press from the keyboard.
 #[cfg(target_os = "linux")]
-async fn keyboard_event(event: LinkEvent, connection: &zbus::Connection) {
+async fn keyboard_event(generation: u64, event: LinkEvent, connection: &zbus::Connection) {
+    if !session_is_current(generation) {
+        return;
+    }
     match event {
         LinkEvent::Backlight(level, levels, status) => {
             tracing::debug!(level, levels, status, "Keyboard backlight changed");
@@ -618,13 +743,18 @@ async fn keyboard_event(event: LinkEvent, connection: &zbus::Connection) {
         LinkEvent::HostSwitch(old, new) => {
             tracing::info!(old, new, "Keyboard Easy-Switch key");
             if move_together() {
-                if let Some(slot) = crate::easy_switch::keyboard_left(old, new) {
-                    crate::easy_switch::move_mouse(slot);
+                if let Some(slot) = crate::easy_switch::keyboard_left(generation, old, new) {
+                    crate::easy_switch::move_mouse(generation, slot);
                 }
             }
         }
         LinkEvent::Up => {}
     }
+}
+
+#[cfg(target_os = "linux")]
+fn session_is_current(generation: u64) -> bool {
+    manager().lock().is_ok_and(|m| m.session_is_current(generation))
 }
 
 #[cfg(target_os = "linux")]
@@ -639,7 +769,7 @@ fn move_together() -> bool {
 /// events and, for moving together, its slots (it cannot be read once it has
 /// left). An index stays 0 while the keyboard sleeps and is learned later.
 #[cfg(target_os = "linux")]
-async fn learn_keyboard(indices: &Arc<EventIndices>) {
+async fn learn_keyboard(generation: u64, indices: &Arc<EventIndices>) {
     use std::sync::atomic::Ordering;
     // Learned whether or not "move together" is on, so turning it on works
     // at once; the switch itself checks the setting when a key is pressed.
@@ -647,6 +777,9 @@ async fn learn_keyboard(indices: &Arc<EventIndices>) {
     let need_host = indices.change_host.load(Ordering::Relaxed) == 0;
     let learned = tokio::task::spawn_blocking(move || {
         let mut m = manager().lock().ok()?;
+        if !m.session_is_current(generation) {
+            return None;
+        }
         let backlight = if need_backlight { m.backlight_index() } else { None };
         let host = if need_host { m.change_host_index() } else { None };
         let slots = m.hosts_table();
@@ -662,7 +795,7 @@ async fn learn_keyboard(indices: &Arc<EventIndices>) {
         if let Some(i) = host {
             indices.change_host.store(i, Ordering::Relaxed);
         }
-        crate::easy_switch::remember_keyboard(slots);
+        crate::easy_switch::remember_keyboard(generation, slots);
     }
 }
 
@@ -737,10 +870,13 @@ fn watch_for_link_up(
 
 /// Read the keyboard's battery right after a link-up and broadcast it.
 #[cfg(target_os = "linux")]
-async fn announce_keyboard_battery(connection: &zbus::Connection) {
+async fn announce_keyboard_battery(generation: u64, connection: &zbus::Connection) {
     tokio::time::sleep(LINK_SETTLE).await;
-    let battery = tokio::task::spawn_blocking(|| {
+    let battery = tokio::task::spawn_blocking(move || {
         manager().lock().ok().and_then(|mut m| {
+            if !m.session_is_current(generation) {
+                return None;
+            }
             m.mark_awake();
             m.query_battery()
         })
@@ -755,14 +891,20 @@ async fn announce_keyboard_battery(connection: &zbus::Connection) {
     // Mouse and keyboard move together: learn the keyboard's slots while it
     // is here, and deliver a switch that waited for it to wake.
     if move_together() {
-        let _ = tokio::task::spawn_blocking(|| {
-            let slots = manager().lock().map(|mut m| m.hosts_table()).unwrap_or_default();
-            crate::easy_switch::remember_keyboard(slots);
-            if let Some(slot) = crate::easy_switch::take_pending() {
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(mut keyboard) = manager().lock() else { return };
+            if !keyboard.session_is_current(generation) {
+                return;
+            }
+            crate::easy_switch::remember_keyboard(generation, keyboard.hosts_table());
+            if let Some(slot) = crate::easy_switch::take_pending(generation) {
                 crate::easy_switch::move_keyboard(slot);
             }
         })
         .await;
+    }
+    if !session_is_current(generation) {
+        return;
     }
     if let Err(e) = connection
         .emit_signal(
@@ -1010,6 +1152,25 @@ mod tests {
         let _ = mgr.query_battery();
         // set_backlight returns false when no keyboard is present.
         let _ = mgr.set_backlight(50);
+    }
+
+    #[test]
+    fn selecting_another_keyboard_invalidates_the_slot_and_session() {
+        let mut manager = KeyboardManager::new();
+        let mut config: MxKeysConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(manager.apply_config(&config));
+        assert!(config.target.is_none());
+        let old_generation = manager.generation;
+        manager.slot = Some(("/dev/hidraw1".into(), 1));
+        manager.paired_cache = Some((true, std::time::Instant::now()));
+
+        config.target = Some(KeyboardTarget { receiver_id: "serial:bolt".into(), slot: 3, wpid: 0xB366 });
+        assert!(manager.apply_config(&config));
+        assert!(!manager.session_is_current(old_generation));
+        assert!(manager.slot.is_none());
+        assert!(manager.paired_cache.is_none());
+        assert!(!manager.keyboard_paired());
+        assert!(!manager.apply_config(&config));
     }
 
     #[test]

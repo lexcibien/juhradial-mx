@@ -27,6 +27,7 @@ struct Cache {
     mouse: Vec<HostSlot>,
     mouse_current: Option<u8>,
     keyboard: Vec<HostSlot>,
+    keyboard_generation: u64,
     pending: Option<(u8, Instant)>,
     keyboard_led: Option<Instant>,
 }
@@ -35,6 +36,7 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
     mouse: Vec::new(),
     mouse_current: None,
     keyboard: Vec::new(),
+    keyboard_generation: 0,
     pending: None,
     keyboard_led: None,
 });
@@ -54,12 +56,28 @@ pub fn remember_mouse(slots: Vec<HostSlot>, current: Option<u8>) {
     }
 }
 
-pub fn remember_keyboard(slots: Vec<HostSlot>) {
+pub fn reset_keyboard(generation: u64) {
     if let Ok(mut c) = CACHE.lock() {
-        if !slots.is_empty() {
+        c.keyboard_generation = generation;
+        c.keyboard.clear();
+        c.pending = None;
+        c.keyboard_led = None;
+    }
+}
+
+pub fn remember_keyboard(generation: u64, slots: Vec<HostSlot>) {
+    if let Ok(mut c) = CACHE.lock() {
+        if c.keyboard_generation == generation && !slots.is_empty() {
             c.keyboard = slots;
         }
     }
+}
+
+/// A requested host change, tied to the keyboard whose hosts were matched.
+#[derive(Clone, Copy)]
+pub struct KeyboardSwitch {
+    slot: u8,
+    generation: u64,
 }
 
 /// The keyboard slot that holds the computer in mouse slot `to`: the paired
@@ -78,21 +96,23 @@ pub fn keyboard_slot_for(mouse: &[HostSlot], keyboard: &[HostSlot], to: u8) -> O
 /// A CHANGE_HOST event from the mouse, `[old, new]`. Trusted only when
 /// `old` is this computer's slot (so a one-byte event can never send the
 /// keyboard somewhere random). Returns the keyboard slot to switch to.
-pub fn mouse_left(old: u8, new: u8) -> Option<u8> {
+pub fn mouse_left(old: u8, new: u8) -> Option<KeyboardSwitch> {
     let c = CACHE.lock().ok()?;
     if c.mouse_current != Some(old) || new == old || keyboard_led_recently(&c) {
         return None;
     }
-    keyboard_slot_for(&c.mouse, &c.keyboard, new)
+    let slot = keyboard_slot_for(&c.mouse, &c.keyboard, new)?;
+    Some(KeyboardSwitch { slot, generation: c.keyboard_generation })
 }
 
 /// SetHost moved the mouse to `to` (the ring, Settings).
-pub fn mouse_sent(to: u8) -> Option<u8> {
+pub fn mouse_sent(to: u8) -> Option<KeyboardSwitch> {
     let c = CACHE.lock().ok()?;
     if c.mouse_current == Some(to) || keyboard_led_recently(&c) {
         return None;
     }
-    keyboard_slot_for(&c.mouse, &c.keyboard, to)
+    let slot = keyboard_slot_for(&c.mouse, &c.keyboard, to)?;
+    Some(KeyboardSwitch { slot, generation: c.keyboard_generation })
 }
 
 /// The mouse slot to follow a keyboard that switched from keyboard slot
@@ -109,8 +129,11 @@ pub fn follow_slot(mouse: &[HostSlot], mouse_current: Option<u8>, keyboard: &[Ho
 /// The keyboard's own Easy-Switch key sent it from slot `old` to `new`.
 /// Returns the mouse slot to send the mouse to, if it should follow. A
 /// keyboard switch still waiting for the keyboard is void either way.
-pub fn keyboard_left(old: u8, new: u8) -> Option<u8> {
+pub fn keyboard_left(generation: u64, old: u8, new: u8) -> Option<u8> {
     let mut c = CACHE.lock().ok()?;
+    if c.keyboard_generation != generation {
+        return None;
+    }
     c.pending = None;
     let to = follow_slot(&c.mouse, c.mouse_current, &c.keyboard, old, new)?;
     c.keyboard_led = Some(Instant::now());
@@ -118,10 +141,20 @@ pub fn keyboard_left(old: u8, new: u8) -> Option<u8> {
 }
 
 /// Send the mouse to `slot` (the keyboard left for that computer).
-pub fn move_mouse(slot: u8) {
+pub fn move_mouse(generation: u64, slot: u8) {
     let Some(manager) = crate::actions::device_manager() else { return };
     std::thread::spawn(move || {
-        let result = manager.lock().map_err(|_| "mouse lock".to_string()).and_then(|mut m| m.set_current_host(slot));
+        if !crate::keyboard::manager().lock().is_ok_and(|keyboard| keyboard.session_is_paired(generation)) {
+            return;
+        }
+        let result = {
+            let Ok(mut mouse) = manager.lock() else { return };
+            let Ok(cache) = CACHE.lock() else { return };
+            if cache.keyboard_generation != generation {
+                return;
+            }
+            mouse.set_current_host(slot)
+        };
         match result {
             Ok(()) => {
                 tracing::info!(slot, "Mouse followed the keyboard");
@@ -132,30 +165,39 @@ pub fn move_mouse(slot: u8) {
     });
 }
 
-pub fn set_pending(slot: u8) {
+fn set_pending(request: KeyboardSwitch) {
     if let Ok(mut c) = CACHE.lock() {
-        c.pending = Some((slot, Instant::now()));
+        if c.keyboard_generation == request.generation {
+            c.pending = Some((request.slot, Instant::now()));
+        }
     }
 }
 
 /// A switch still waiting for the keyboard (taken once).
-pub fn take_pending() -> Option<u8> {
+pub fn take_pending(generation: u64) -> Option<KeyboardSwitch> {
     let mut c = CACHE.lock().ok()?;
-    c.pending.take().filter(|(_, at)| at.elapsed() < PENDING_TTL).map(|(s, _)| s)
+    if c.keyboard_generation != generation {
+        return None;
+    }
+    let (slot, at) = c.pending.take()?;
+    (at.elapsed() < PENDING_TTL).then_some(KeyboardSwitch { slot, generation })
 }
 
 /// Send the keyboard to `slot`; if it is asleep, keep it for its link-up.
-pub fn move_keyboard(slot: u8) {
+pub fn move_keyboard(request: KeyboardSwitch) {
     std::thread::spawn(move || {
-        let result = crate::keyboard::manager()
-            .lock()
-            .map_err(|_| "keyboard lock".to_string())
-            .and_then(|mut m| m.set_current_host(slot));
+        let slot = request.slot;
+        let Ok(mut keyboard) = crate::keyboard::manager().lock() else { return };
+        if !keyboard.session_is_current(request.generation) {
+            return;
+        }
+        let result = keyboard.set_current_host(slot);
+        drop(keyboard);
         match result {
             Ok(()) => tracing::info!(slot, "Keyboard followed the mouse"),
             Err(e) => {
                 tracing::info!(slot, error = %e, "Keyboard not reachable; switching when it wakes");
-                set_pending(slot);
+                set_pending(request);
             }
         }
     });

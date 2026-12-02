@@ -617,6 +617,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             juhradiald::config::new_shared_config()
         }
     };
+    if let Ok(config) = shared_config.read() {
+        juhradiald::keyboard::configure(&config.keyboard.mx_keys);
+    }
     log_startup_phase(&startup_started_at, "config");
 
     // Initialize haptic manager for MX4 haptic feedback

@@ -830,22 +830,27 @@ impl GamingConfig {
 // Keyboard Configuration (BETA, opt-in)
 // ============================================================================
 
-/// MX Keys S HID++ options (battery readback + backlight). BETA.
-///
-/// Off by default. While disabled the daemon never opens or talks HID++ to any
-/// keyboard, so a normal mouse-only setup is completely unaffected. Even when
-/// enabled, the HID++ paths only run in response to an explicit D-Bus call.
+/// A keyboard paired with a specific Bolt receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardTarget {
+    pub receiver_id: String,
+    pub slot: u8,
+    pub wpid: u16,
+}
+
+/// Logitech keyboard HID++ options (beta, off by default).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MxKeysConfig {
-    /// Allow the daemon to talk HID++ to an MX Keys S keyboard for battery
-    /// readback and backlight control. Volatile reads are safe; the backlight
-    /// SET is UNVERIFIED on hardware (see `hidpp::device::HidppDevice::set_backlight`).
+    /// Enable HID++ battery readback, backlight control and event handling.
     #[serde(default)]
     pub enabled: bool,
     /// Move the keyboard to the same computer when the mouse switches
     /// (matched by host name). Off by default.
     #[serde(default)]
     pub move_together: bool,
+    /// When absent, discover the first compatible keyboard automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<KeyboardTarget>,
 }
 
 /// Generic keyboard remap + MX Keys S support. BETA, opt-in.

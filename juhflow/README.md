@@ -109,6 +109,7 @@ GET/SET /thumbwheel/{deviceId}/params     — { speed, dir, isSmooth }
 ### Device IDs
 - MX Master 4: `dev00000000` (PID: 0xB042, BLE)
 - MX Keys S: `dev00000001` (PID: 0xB378, BLE)
+- MX Mechanical: `dev00000002` (PID: 0xB366, BLE)
 
 ## Channel Mapping (Julian's Setup)
 - Channel 1 (host index 0): Linux/JuhLabs via BLEPRO (Bolt receiver)

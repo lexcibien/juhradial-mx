@@ -397,6 +397,7 @@ impl JuhRadialService {
                 match self.config.write() {
                     Ok(mut config) => {
                         extra_cids.extend(config.extra_control_cids());
+                        crate::keyboard::configure(&new_config.keyboard.mx_keys);
                         *config = new_config;
                         crate::keypad::refresh();
                         tracing::info!(
@@ -708,7 +709,8 @@ impl JuhRadialService {
             .ok()
             .and_then(|m| Some((m.device_path()?, m.device_index()?)));
         let rows = on_thread(move || {
-            let keyboard = crate::keyboard::manager().lock().ok().and_then(|mut k| k.receiver_slot());
+            let mut keyboard_manager = crate::keyboard::manager().lock().ok();
+            let keyboard = keyboard_manager.as_mut().and_then(|k| k.receiver_slot());
             crate::hidpp::device::HidppDevice::list_receivers()
                 .into_iter()
                 .map(|(path, bolt, devices)| {
@@ -729,6 +731,18 @@ impl JuhRadialService {
         .await
         .unwrap_or_default();
         Ok(rows)
+    }
+
+    /// Bolt keyboards available for selection. Rows contain receiver ID,
+    /// receiver slot, wireless product ID and the receiver's name for the device.
+    async fn list_keyboard_targets(&self) -> fdo::Result<Vec<(String, u8, u16, String)>> {
+        Ok(on_thread(|| {
+            // Pairing-register replies share the same receiver report channel.
+            let _keyboard = crate::keyboard::manager().lock().ok();
+            crate::hidpp::device::HidppDevice::list_keyboard_targets()
+        })
+        .await
+        .unwrap_or_default())
     }
 
     /// Scroll force (0x2111 tunable torque): (supported, current %, default %).
@@ -1275,13 +1289,22 @@ impl JuhRadialService {
         if !enabled {
             return Ok((0, false));
         }
-        match crate::keyboard::manager().lock() {
-            Ok(mut mgr) => Ok(mgr.query_battery().unwrap_or((0, false))),
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to lock keyboard manager for battery");
-                Ok((0, false))
-            }
-        }
+        Ok(on_thread(|| crate::keyboard::manager().lock().ok()?.query_battery())
+            .await
+            .flatten()
+            .unwrap_or((0, false)))
+    }
+
+    /// Receiver path and slot of the current HID++ session, or empty/zero.
+    #[zbus(out_args("receiver", "slot"))]
+    async fn get_keyboard_active_slot(&self) -> fdo::Result<(String, u8)> {
+        Ok(on_thread(|| {
+            let (path, slot) = crate::keyboard::manager().lock().ok()?.active_receiver_slot()?;
+            Some((path.to_string_lossy().into_owned(), slot))
+        })
+        .await
+        .flatten()
+        .unwrap_or_default())
     }
 
     /// Whether a keyboard is paired to a connected receiver.
@@ -1360,6 +1383,20 @@ impl JuhRadialService {
                 b.dhi.saturating_mul(5),
                 b.dpow.saturating_mul(5),
             )
+        }))
+    }
+
+    /// Whether the selected keyboard supports Manual, level and duration writes.
+    #[zbus(out_args("manual", "level", "durations"))]
+    async fn get_keyboard_backlight_capabilities(&self) -> fdo::Result<(bool, bool, bool)> {
+        if !self.keyboard_enabled() {
+            return Ok((false, false, false));
+        }
+        let state = on_thread(|| crate::keyboard::manager().lock().ok()?.backlight_state())
+            .await
+            .flatten();
+        Ok(state.map_or((false, false, false), |state| {
+            (state.manual_supported(), state.level_supported, state.durations_supported)
         }))
     }
 
