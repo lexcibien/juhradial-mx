@@ -84,14 +84,15 @@ def test_backlight_read_back_lands_in_the_keyboard_info(backend):
         assert backend._keyboard_info([0, False], [True], [[]], r)["backlight"] == {"ok": False}
 
 
-def test_request_keyboard_info_reads_the_backlight_last(backend):
+def test_request_keyboard_info_falls_back_to_legacy_reads(backend):
     backend.daemon.answers = {"GetKeyboardBattery": [70, False], "GetKeyboardPaired": [True],
                               "ListKeyboardKeys": [[]], "GetKeyboardBacklight": BACKLIGHT}
     seen = []
     backend.keyboardInfoReady.connect(lambda info: seen.append(dict(info)))
     backend.requestKeyboardInfo()
     assert [m for m, _a in backend.daemon.calls] == [
-        "GetKeyboardBattery", "GetKeyboardPaired", "ListKeyboardKeys", "GetKeyboardBacklight"]
+        "ListKeyboardTargets", "GetKeyboardBattery", "GetKeyboardPaired",
+        "ListKeyboardKeys", "GetKeyboardBacklight"]
     assert seen[-1]["backlight"]["ok"] and seen[-1]["battery"] == 70
 
 

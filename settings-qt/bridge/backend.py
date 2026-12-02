@@ -762,7 +762,7 @@ SEARCH_INDEX = [
     ("easyswitch", "Computers", "Easy-Switch", "switch host computer change device channel os icon paired"),
     # Devices
     ("devices", "Connected devices", "", "devices paired connected list hardware mouse keyboard battery asleep"),
-    ("devices", "MX Keys S support", "Keyboard", "keyboard mx keys battery backlight enable beta"),
+    ("devices", "Logitech keyboard support", "Keyboard", "keyboard mx keys mechanical bolt battery backlight enable beta"),
     ("devices", "Backlight", "Keyboard", "keyboard backlight automatic manual light sensor brightness"),
     ("devices", "Stay on for", "Keyboard", "keyboard backlight timeout duration stay on fade"),
     ("devices", "Warn me at", "Battery alerts", "battery low alert notification warning percent threshold"),
@@ -1541,6 +1541,12 @@ class Backend(QObject):
         self.daemon.newAppSeen.connect(self._on_new_app)
         self._kb_info = None
         self._kb_last_battery = 0
+        self._kb_targets = None
+        self._kb_request = 0
+        self._kb_reading = False
+        self._kb_switching = False
+        self._kb_writing = False
+        self._kb_reload_failed = False
         self.daemon.keyboardBatteryChanged.connect(self._on_keyboard_battery)
         self.daemon.keyboardBacklightChanged.connect(self._on_keyboard_backlight)
         self.daemon.linkChanged.connect(self._set_link_live)
@@ -2380,8 +2386,10 @@ class Backend(QObject):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(f.name, CONFIG)
+            return True
         except Exception as e:
             self.toast.emit(_("Save failed: {error}").format(error=e))
+            return False
 
     def _get_path(self, parts, default=None):
         cur = self._cfg
@@ -3505,32 +3513,103 @@ class Backend(QObject):
                 {"id": "278", "name": _("Back button")},
                 {"id": "274", "name": _("Middle click")}]
 
-    # ---- keyboard (MX Keys S / generic, BETA) ----
-    # Fail-soft against the running daemon: pre-keyboard daemons lack these
-    # methods, so the card just reports "not detected" until the daemon that
-    # ships keyboard support is installed.
+    # ---- Logitech keyboard (beta) ----
+    _KEYBOARD_MODEL_NAMES = {0xB366: "MX Mechanical", 0xB378: "MX Keys S"}
+
+    @staticmethod
+    def _keyboard_target_id(target):
+        if not isinstance(target, dict):
+            return ""
+        return json.dumps([target.get("receiver_id"), target.get("slot"), target.get("wpid")])
+
+    def _keyboard_selection(self):
+        target = self.get("keyboard.mx_keys.target")
+        selected = self._keyboard_target_id(target)
+        rows = [{"id": "", "name": _("Automatic")}]
+        for key, (data, name) in (self._kb_targets or {}).items():
+            rows.append({"id": key, "name": name,
+                         "label": _("{name} (Bolt slot {slot})").format(name=name, slot=data["slot"])})
+        active = (self._kb_targets or {}).get(selected)
+        name = active[1] if active else ""
+        if selected and not active:
+            name = self._KEYBOARD_MODEL_NAMES.get(target.get("wpid"), _("Saved keyboard"))
+            rows.append({"id": selected, "name": _("{name} (unavailable)").format(name=name)})
+        return {"targets": rows, "targetId": selected,
+                "targetName": name,
+                "targetWpid": target.get("wpid", 0) if selected else 0,
+                "selectionSupported": self._kb_targets is not None,
+                "switching": self._kb_switching, "reloadFailed": self._kb_reload_failed}
+
+    @pyqtSlot(str)
+    def setKeyboardTarget(self, target_id):
+        if self._kb_switching or self._kb_writing or self._kb_targets is None:
+            return
+        if target_id and target_id not in self._kb_targets:
+            return
+        previous = self.get("keyboard.mx_keys.target")
+        target = self._kb_targets[target_id][0] if target_id else None
+        if previous == target and not self._kb_reload_failed:
+            return
+        path = ["keyboard", "mx_keys", "target"]
+        self._set_path(path, target)
+        if not self._save():
+            self._set_path(path, previous)
+            self.requestKeyboardInfo()
+            return
+        self.configChanged.emit()
+        self._reload_keyboard_target()
+
+    def _reload_keyboard_target(self):
+        self._kb_switching = True
+        self._kb_request += 1
+        self._kb_reading = False
+        self._kb_last_battery = 0
+        self._kb_low_notified = False
+        self._kb_info = self._keyboard_info(None, None, None)
+        self._kb_info["pending"] = True
+        self.keyboardInfoReady.emit(self._kb_info)
+
+        def done(reply):
+            self._kb_switching = False
+            self._kb_reload_failed = reply is None
+            self._request_keyboard_info()
+
+        self.daemon.call_then("ReloadConfig", done)
+
     @pyqtSlot(result="QVariant")
     def keyboardInfo(self):
         """Blocking variant (tests, scripts). Pages use requestKeyboardInfo()."""
+        selected = self._keyboard_target_id(self.get("keyboard.mx_keys.target"))
+        if self._kb_switching or self._kb_reload_failed or (selected and selected not in (self._kb_targets or {})):
+            return self._keyboard_info(None, None, None)
         battery = self.daemon.call("GetKeyboardBattery")
         paired = self.daemon.call("GetKeyboardPaired")
         keys = self.daemon.call("ListKeyboardKeys")
-        return self._keyboard_info(battery, paired, keys, self.daemon.call("GetKeyboardBacklight"))
+        backlight = self.daemon.call("GetKeyboardBacklight")
+        capabilities = self.daemon.call("GetKeyboardBacklightCapabilities") if self._kb_targets is not None else None
+        return self._keyboard_info(battery, paired, keys, backlight, capabilities)
 
     @staticmethod
-    def _backlight_info(r):
+    def _backlight_info(r, capabilities=None, legacy=True):
         """GetKeyboardBacklight as a dict; {"ok": False} when unreadable (support
         off, asleep, or an older daemon without the method)."""
         if not r or len(r) < 10 or not bool(r[0]):
             return {"ok": False}
         levels = max(2, _to_int(r[4], 8))
         level = _to_int(r[3])
+        if capabilities and len(capabilities) == 1 and isinstance(capabilities[0], (tuple, list)):
+            capabilities = capabilities[0]
+        manual, brightness, durations = (
+            map(bool, capabilities) if capabilities is not None and len(capabilities) == 3
+            else (legacy, legacy, legacy)
+        )
         return {"ok": True, "enabled": bool(r[1]), "mode": _to_int(r[2]), "level": level,
                 "levels": levels, "percent": round(level * 100 / (levels - 1)),
                 "status": _to_int(r[5], 255), "autoSupported": bool(r[6]),
+                "manualSupported": manual, "brightnessSupported": brightness, "durationsSupported": durations,
                 "away": _to_int(r[7]), "near": _to_int(r[8]), "powered": _to_int(r[9])}
 
-    def _keyboard_info(self, battery, paired, keys, backlight=None):
+    def _keyboard_info(self, battery, paired, keys, backlight=None, capabilities=None, active_slot=None):
         enabled = bool(self.get("keyboard.mx_keys.enabled", False))
         pct, charging = 0, False
         if battery and len(battery) >= 2:
@@ -3538,23 +3617,35 @@ class Backend(QObject):
         # Paired = receiver pairing table; true even while the keyboard's radio
         # sleeps (battery reads 0 then). Distinguishes "asleep" from "absent".
         is_paired = bool(paired[0]) if paired else False
-        present = is_paired or pct > 0 or charging
+        light = self._backlight_info(backlight, capabilities, legacy=self._kb_targets is None)
+        awake = pct > 0 or charging or light["ok"]
+        present = is_paired or awake
         key_list = keys[0] if keys and keys[0] else []
+        receiver, slot = (str(active_slot[0]), _to_int(active_slot[1])) if active_slot and len(active_slot) >= 2 else ("", 0)
+        if self._kb_info and receiver and (receiver, slot) != (
+                self._kb_info.get("activeReceiver"), self._kb_info.get("activeSlot")):
+            self._kb_last_battery = 0
         if pct > 0:
             self._kb_last_battery = pct
         return {"present": present, "enabled": enabled, "battery": pct,
-                "charging": charging, "sleeping": present and pct == 0,
+                "charging": charging, "sleeping": present and not awake,
                 "keyCount": len(key_list), "pending": False,
                 "lastBattery": self._kb_last_battery,
-                "backlight": self._backlight_info(backlight)}
+                "activeReceiver": receiver, "activeSlot": slot,
+                "backlight": light,
+                **self._keyboard_selection()}
 
     def _on_keyboard_battery(self, pct, charging):
         """KeyboardBatteryChanged: the keyboard is awake right now."""
         if pct <= 0:
             return
+        if self._kb_switching or self._kb_writing or self._kb_reload_failed:
+            return
+        if self._kb_targets is not None or self.get("keyboard.mx_keys.target"):
+            self._refresh_selected_keyboard()
+            return
         self._kb_last_battery = pct
-        info = dict(self._kb_info or {
-            "enabled": bool(self.get("keyboard.mx_keys.enabled", False)), "keyCount": 0})
+        info = dict(self._kb_info or self._keyboard_info(None, None, None))
         info.update({"present": True, "battery": pct, "charging": bool(charging),
                      "sleeping": False, "pending": False, "lastBattery": pct})
         self._kb_info = info
@@ -3564,6 +3655,11 @@ class Backend(QObject):
     def _on_keyboard_backlight(self, level, levels, status):
         """KeyboardBacklightChanged: the F-row backlight keys (or the light
         sensor) changed the level; the Devices card follows without a read."""
+        if self._kb_switching or self._kb_writing or self._kb_reload_failed:
+            return
+        if self._kb_targets is not None or self.get("keyboard.mx_keys.target"):
+            self._refresh_selected_keyboard()
+            return
         info = dict(self._kb_info or {})
         backlight = dict(info.get("backlight") or {})
         if not backlight.get("ok") or levels < 2:
@@ -3576,35 +3672,101 @@ class Backend(QObject):
 
     @pyqtSlot()
     def requestKeyboardInfo(self):
-        """Non-blocking keyboardInfo(): the three keyboard calls can each take
-        seconds while the daemon probes the receiver, and running them inline
-        froze the Devices page on open. keyboardInfoReady carries the dict."""
-        # One call at a time, in the order the blocking version used: the
-        # daemon's pairing-table probe listens on the receiver for 500 ms and
-        # misses its answer when its own battery scan runs at the same time
-        # (three concurrent calls read "not detected" for a paired keyboard).
+        if self._kb_switching or self._kb_writing:
+            return
+        if self._kb_reload_failed:
+            self._reload_keyboard_target()
+        else:
+            self._request_keyboard_info()
+
+    def _refresh_selected_keyboard(self):
+        if not self._kb_reading:
+            self._request_keyboard_info(refresh_targets=False, notify_battery=True)
+
+    @pyqtSlot()
+    def refreshKeyboardLive(self):
+        if (not self._kb_reading and not self._kb_switching and not self._kb_writing
+                and not self._kb_reload_failed and self.get("keyboard.mx_keys.enabled", False)):
+            selected = self._keyboard_target_id(self.get("keyboard.mx_keys.target"))
+            missing = bool(selected) and selected not in (self._kb_targets or {})
+            self._request_keyboard_info(refresh_targets=missing)
+
+    def _request_keyboard_info(self, refresh_targets=True, notify_battery=False):
+        """Read receiver and keyboard state serially, without blocking Qt."""
+        self._kb_request += 1
+        request = self._kb_request
+        self._kb_reading = True
         state = {}
-        order = ("GetKeyboardBattery", "GetKeyboardPaired", "ListKeyboardKeys", "GetKeyboardBacklight")
+        reads = ("GetKeyboardBattery", "GetKeyboardPaired", "ListKeyboardKeys", "GetKeyboardBacklight",
+                 "GetKeyboardBacklightCapabilities", "GetKeyboardActiveSlot")
+
+        def finish():
+            self._kb_reading = False
+            self._kb_info = self._keyboard_info(*(state.get(name) for name in reads))
+            if notify_battery:
+                self._maybe_kb_low_notify(self._kb_info["battery"], self._kb_info["charging"])
+            self.keyboardInfoReady.emit(self._kb_info)
 
         def step(i):
-            if i == len(order):
-                self._kb_info = self._keyboard_info(
-                    state["GetKeyboardBattery"], state["GetKeyboardPaired"],
-                    state["ListKeyboardKeys"], state["GetKeyboardBacklight"])
-                self.keyboardInfoReady.emit(self._kb_info)
+            if i == len(reads):
+                finish()
                 return
-            name = order[i]
+            name = reads[i]
+            backlight = state.get("GetKeyboardBacklight")
+            if name == "GetKeyboardBacklightCapabilities" and (
+                    self._kb_targets is None or not (backlight and backlight[0])):
+                step(i + 1)
+                return
+            if name == "GetKeyboardActiveSlot" and (
+                    self._kb_targets is None or self.get("keyboard.mx_keys.target")):
+                step(i + 1)
+                return
 
             def _cb(args):
-                state[name] = args
-                step(i + 1)
+                if request == self._kb_request:
+                    state[name] = args
+                    step(i + 1)
             self.daemon.call_then(name, _cb)
-        step(0)
+
+        def read_selected():
+            selected = self._keyboard_target_id(self.get("keyboard.mx_keys.target"))
+            if self._kb_reload_failed or (selected and selected not in (self._kb_targets or {})):
+                finish()
+            else:
+                step(0)
+
+        def targets_ready(reply):
+            if request != self._kb_request:
+                return
+            # None means the method is unavailable. [[]] is a working daemon
+            # with no paired Bolt keyboards.
+            self._kb_targets = {} if reply else None
+            for receiver, slot, wpid, name in (reply[0] if reply else []):
+                data = {"receiver_id": str(receiver), "slot": _to_int(slot), "wpid": _to_int(wpid)}
+                label = self._KEYBOARD_MODEL_NAMES.get(data["wpid"], str(name))
+                self._kb_targets[self._keyboard_target_id(data)] = (data, label or _("Logitech keyboard"))
+            read_selected()
+
+        if refresh_targets:
+            self.daemon.call_then("ListKeyboardTargets", targets_ready)
+        else:
+            read_selected()
 
     def _kb_write_then(self, method, *args):
         """A backlight write, then a fresh read so the card shows what the
         keyboard applied. A sleeping keyboard ignores HID++ until a key press."""
+        selected = self._keyboard_target_id(self.get("keyboard.mx_keys.target"))
+        if (self._kb_switching or self._kb_writing or self._kb_reload_failed
+                or (selected and selected not in (self._kb_targets or {}))):
+            return
+        self._kb_writing = True
+        self._kb_request += 1
+        self._kb_reading = False
+        self._kb_info = dict(self._kb_info or self._keyboard_info(None, None, None), pending=True)
+        self.keyboardInfoReady.emit(self._kb_info)
+
         def done(r):
+            self._kb_writing = False
             if not (r and r[0]):
                 self.notify(_("The keyboard did not answer. Press a key to wake it, then try again."), "warning")
             self.requestKeyboardInfo()
@@ -3625,7 +3787,11 @@ class Backend(QObject):
         """How long the backlight stays on after the hands leave (the same for
         hands away and hands near) and on a cable; 0 keeps a value."""
         s, pw = max(0, int(seconds)), max(0, int(powered_seconds))
-        self._kb_write_then("SetKeyboardBacklightDurations", _u16(s), _u16(s), _u16(pw))
+        self.setKeyboardBacklightDelays(s, s, pw)
+
+    @pyqtSlot(int, int, int)
+    def setKeyboardBacklightDelays(self, away, near, powered):
+        self._kb_write_then("SetKeyboardBacklightDurations", _u16(away), _u16(near), _u16(powered))
 
     @pyqtSlot(int, result="QVariant")
     def backlightDurations(self, current=0):

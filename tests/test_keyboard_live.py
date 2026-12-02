@@ -81,3 +81,138 @@ def test_backlight_keys_move_the_card_without_a_read(backend):
     assert (light["level"], light["levels"], light["percent"], light["status"]) == (3, 8, 43, 4)
     src = (REPO_ROOT / "settings-qt" / "bridge" / "backend.py").read_text(encoding="utf-8")
     assert 'self._bus.connect("", OBJ_PATH, IFACE, "KeyboardBacklightChanged", self._on_kb_backlight)' in src
+
+
+def test_keyboard_selection_waits_for_reload_and_drops_old_reads(backend, monkeypatch):
+    backend.setLocal("keyboard.mx_keys.enabled", True)
+    seen = _kb_updates(backend)
+    replies = {
+        "ListKeyboardTargets": [[("bolt", 1, 0xB378, "MX KEYS S"), ("bolt", 3, 0xB366, "MX MCHNCL")]],
+        "GetKeyboardBattery": [55, False],
+        "GetKeyboardPaired": [True],
+        "ListKeyboardKeys": [[]],
+        "GetKeyboardBacklight": [True, True, 1, 4, 8, 2, True, 15, 30, 300],
+        "GetKeyboardBacklightCapabilities": [False, False, True],
+        "GetKeyboardActiveSlot": ["/dev/hidraw2", 1],
+    }
+    pending = []
+    calls = []
+
+    def call(method, callback, *args):
+        calls.append(method)
+        if method == "ReloadConfig":
+            pending.append(callback)
+        else:
+            callback(replies[method])
+
+    monkeypatch.setattr(backend.daemon, "call_then", call)
+    backend.requestKeyboardInfo()
+    mechanical = seen[-1]["targets"][2]
+    assert mechanical["name"] == "MX Mechanical"
+    assert seen[-1]["backlight"]["durationsSupported"]
+    assert not seen[-1]["backlight"]["manualSupported"]
+    assert not seen[-1]["backlight"]["brightnessSupported"]
+
+    old_battery = []
+    monkeypatch.setattr(backend.daemon, "call_then",
+                        lambda method, callback, *args: old_battery.append(callback)
+                        if method == "GetKeyboardBattery" else call(method, callback, *args))
+    backend.requestKeyboardInfo()
+    backend.setKeyboardTarget(mechanical["id"])
+    assert backend.get("keyboard.mx_keys.target") == {"receiver_id": "bolt", "slot": 3, "wpid": 0xB366}
+    assert seen[-1]["pending"] and seen[-1]["switching"] and seen[-1]["lastBattery"] == 0
+    old_battery.pop()([95, False])
+    backend.daemon.keyboardBatteryChanged.emit(95, False)
+    backend.setKeyboardBacklight(20)
+    backend.requestKeyboardInfo()
+    assert calls[-1] == "ReloadConfig"
+    assert seen[-1]["battery"] == 0
+
+    monkeypatch.setattr(backend.daemon, "call_then", call)
+    pending.pop()([])
+    assert seen[-1]["targetName"] == "MX Mechanical"
+    assert seen[-1]["battery"] == 55 and not seen[-1]["switching"]
+    assert seen[-1]["targetId"] == mechanical["id"]
+    backend.daemon.keyboardBatteryChanged.emit(99, False)
+    assert seen[-1]["battery"] == 55
+
+    replies["ListKeyboardTargets"] = [[("bolt", 1, 0xB378, "MX KEYS S")]]
+    calls.clear()
+    backend.requestKeyboardInfo()
+    assert calls == ["ListKeyboardTargets"]
+    assert not seen[-1]["present"] and not seen[-1]["backlight"]["ok"]
+    assert seen[-1]["targets"][-1]["id"] == mechanical["id"]
+
+
+def test_legacy_keyboard_controls_remain_available(backend, monkeypatch):
+    seen = _kb_updates(backend)
+    replies = {
+        "GetKeyboardBattery": [88, False],
+        "GetKeyboardPaired": [True],
+        "ListKeyboardKeys": [[]],
+        "GetKeyboardBacklight": [True, True, 3, 7, 8, 5, True, 15, 30, 300],
+    }
+    monkeypatch.setattr(backend.daemon, "call_then", lambda method, cb: cb(replies.get(method)))
+    backend.requestKeyboardInfo()
+    assert not seen[-1]["selectionSupported"]
+    assert seen[-1]["backlight"]["manualSupported"]
+    assert seen[-1]["backlight"]["brightnessSupported"]
+    assert seen[-1]["backlight"]["durationsSupported"]
+
+
+def test_live_read_recovers_without_an_event_and_uses_the_active_slot(backend, monkeypatch):
+    backend.setLocal("keyboard.mx_keys.enabled", True)
+    seen = _kb_updates(backend)
+    replies = {
+        "ListKeyboardTargets": [[("bolt", 1, 0xB378, "MX KEYS S"), ("bolt", 3, 0xB366, "MX MCHNCL")]],
+        "GetKeyboardBattery": [0, False],
+        "GetKeyboardPaired": [True],
+        "GetKeyboardActiveSlot": ["/dev/hidraw2", 1],
+    }
+    calls = []
+
+    def call(method, callback):
+        calls.append(method)
+        callback(replies.get(method))
+
+    monkeypatch.setattr(backend.daemon, "call_then", call)
+    backend.requestKeyboardInfo()
+    assert seen[-1]["sleeping"] and seen[-1]["activeSlot"] == 1
+
+    replies.update(GetKeyboardBattery=[55, False], GetKeyboardActiveSlot=["/dev/hidraw2", 3],
+                   GetKeyboardBacklight=[True, True, 1, 6, 8, 4, True, 15, 30, 300],
+                   GetKeyboardBacklightCapabilities=[True, True, True])
+    calls.clear()
+    backend.refreshKeyboardLive()
+    assert "ListKeyboardTargets" not in calls
+    assert not seen[-1]["sleeping"] and seen[-1]["activeSlot"] == 3
+    assert seen[-1]["battery"] == 55 and seen[-1]["backlight"]["level"] == 6
+
+
+def test_keyboard_selection_retry_after_failed_reload(backend, monkeypatch):
+    seen = _kb_updates(backend)
+    reloads = []
+    calls = []
+
+    def call(method, callback, *args):
+        calls.append(method)
+        if method == "ReloadConfig":
+            reloads.append(callback)
+        elif method == "ListKeyboardTargets":
+            callback([[("bolt", 3, 0xB366, "MX MCHNCL")]])
+        else:
+            callback(None)
+
+    monkeypatch.setattr(backend.daemon, "call_then", call)
+    backend.requestKeyboardInfo()
+    target_id = seen[-1]["targets"][1]["id"]
+    backend.setKeyboardTarget(target_id)
+    calls.clear()
+    reloads.pop()(None)
+    assert seen[-1]["reloadFailed"] and seen[-1]["targetId"] == target_id
+    backend.setKeyboardBacklight(20)
+    assert calls == ["ListKeyboardTargets"]
+    backend.requestKeyboardInfo()
+    assert seen[-1]["switching"] and calls[-1] == "ReloadConfig"
+    reloads.pop()([])
+    assert not seen[-1]["reloadFailed"] and seen[-1]["targetId"] == target_id
