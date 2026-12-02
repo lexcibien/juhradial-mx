@@ -762,7 +762,8 @@ SEARCH_INDEX = [
     ("easyswitch", "Computers", "Easy-Switch", "switch host computer change device channel os icon paired"),
     # Devices
     ("devices", "Connected devices", "", "devices paired connected list hardware mouse keyboard battery asleep"),
-    ("devices", "Logitech keyboard support", "Keyboard", "keyboard mx keys mechanical bolt battery backlight enable beta"),
+    ("devices", "Logitech keyboard support", "Keyboard",
+     "keyboard mx keys mechanical bolt battery backlight enable beta"),
     ("devices", "Backlight", "Keyboard", "keyboard backlight automatic manual light sensor brightness"),
     ("devices", "Stay on for", "Keyboard", "keyboard backlight timeout duration stay on fade"),
     ("devices", "Warn me at", "Battery alerts", "battery low alert notification warning percent threshold"),
@@ -3621,7 +3622,10 @@ class Backend(QObject):
         awake = pct > 0 or charging or light["ok"]
         present = is_paired or awake
         key_list = keys[0] if keys and keys[0] else []
-        receiver, slot = (str(active_slot[0]), _to_int(active_slot[1])) if active_slot and len(active_slot) >= 2 else ("", 0)
+        receiver, slot = (
+            (str(active_slot[0]), _to_int(active_slot[1]))
+            if active_slot and len(active_slot) >= 2 else ("", 0)
+        )
         if self._kb_info and receiver and (receiver, slot) != (
                 self._kb_info.get("activeReceiver"), self._kb_info.get("activeSlot")):
             self._kb_last_battery = 0

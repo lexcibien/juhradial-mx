@@ -56,6 +56,7 @@ pub fn remember_mouse(slots: Vec<HostSlot>, current: Option<u8>) {
     }
 }
 
+/// Discard the keyboard's cached host mapping and pending switch.
 pub fn reset_keyboard(generation: u64) {
     if let Ok(mut c) = CACHE.lock() {
         c.keyboard_generation = generation;
@@ -65,6 +66,7 @@ pub fn reset_keyboard(generation: u64) {
     }
 }
 
+/// Cache the paired hosts if they still belong to the active keyboard session.
 pub fn remember_keyboard(generation: u64, slots: Vec<HostSlot>) {
     if let Ok(mut c) = CACHE.lock() {
         if c.keyboard_generation == generation && !slots.is_empty() {
@@ -102,7 +104,10 @@ pub fn mouse_left(old: u8, new: u8) -> Option<KeyboardSwitch> {
         return None;
     }
     let slot = keyboard_slot_for(&c.mouse, &c.keyboard, new)?;
-    Some(KeyboardSwitch { slot, generation: c.keyboard_generation })
+    Some(KeyboardSwitch {
+        slot,
+        generation: c.keyboard_generation,
+    })
 }
 
 /// SetHost moved the mouse to `to` (the ring, Settings).
@@ -112,7 +117,10 @@ pub fn mouse_sent(to: u8) -> Option<KeyboardSwitch> {
         return None;
     }
     let slot = keyboard_slot_for(&c.mouse, &c.keyboard, to)?;
-    Some(KeyboardSwitch { slot, generation: c.keyboard_generation })
+    Some(KeyboardSwitch {
+        slot,
+        generation: c.keyboard_generation,
+    })
 }
 
 /// The mouse slot to follow a keyboard that switched from keyboard slot
@@ -144,11 +152,16 @@ pub fn keyboard_left(generation: u64, old: u8, new: u8) -> Option<u8> {
 pub fn move_mouse(generation: u64, slot: u8) {
     let Some(manager) = crate::actions::device_manager() else { return };
     std::thread::spawn(move || {
-        if !crate::keyboard::manager().lock().is_ok_and(|keyboard| keyboard.session_is_paired(generation)) {
+        if !crate::keyboard::manager()
+            .lock()
+            .is_ok_and(|keyboard| keyboard.session_is_paired(generation))
+        {
             return;
         }
         let result = {
-            let Ok(mut mouse) = manager.lock() else { return };
+            let Ok(mut mouse) = manager.lock() else {
+                return;
+            };
             let Ok(cache) = CACHE.lock() else { return };
             if cache.keyboard_generation != generation {
                 return;
@@ -187,7 +200,9 @@ pub fn take_pending(generation: u64) -> Option<KeyboardSwitch> {
 pub fn move_keyboard(request: KeyboardSwitch) {
     std::thread::spawn(move || {
         let slot = request.slot;
-        let Ok(mut keyboard) = crate::keyboard::manager().lock() else { return };
+        let Ok(mut keyboard) = crate::keyboard::manager().lock() else {
+            return;
+        };
         if !keyboard.session_is_current(request.generation) {
             return;
         }

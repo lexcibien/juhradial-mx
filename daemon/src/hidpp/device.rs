@@ -267,6 +267,7 @@ impl BacklightState {
         self.caps & 0x08 != 0
     }
 
+    /// Whether the device advertises a persistent Manual backlight mode.
     pub fn manual_supported(&self) -> bool {
         self.caps & 0x20 != 0
     }
@@ -893,38 +894,38 @@ impl HidppDevice {
                     Err(_) => continue,
                 };
 
-                let mut hidpp = Self {
-                    device: device_clone,
-                    device_index: *device_index,
-                    connection_type,
-                    feature_table: std::collections::HashMap::new(),
-                    haptic_supported: false,
-                    haptic_feature_index: None,
-                    mx4_haptic_supported: false,
-                    mx4_haptic_feature_index: None,
-                    dpi_supported: false,
-                    dpi_feature_index: None,
-                    dpi_caps: None,
-                    smartshift_supported: false,
-                    smartshift_feature_index: None,
-                    smartshift_is_enhanced: false,
-                    battery_supported: false,
-                    battery_feature_index: None,
-                    is_unified_battery: false,
-                    reprog_controls_supported: false,
-                    reprog_controls_version: 0,
-                    backlight_version: 0,
-                    reprog_controls_feature_index: None,
-                    thumbwheel_supported: false,
-                    thumbwheel_feature_index: None,
-                    controls: Vec::new(),
-                    last_receiver_error: None,
-                    unit_id: None,
-                    firmware: None,
-                    gesture_button_seen: false,
-            gesture_raw_xy_applied: false,
-                    device_path: device_path.clone(),
-                };
+                    let mut hidpp = Self {
+                        device: device_clone,
+                        device_index: *device_index,
+                        connection_type,
+                        feature_table: std::collections::HashMap::new(),
+                        haptic_supported: false,
+                        haptic_feature_index: None,
+                        mx4_haptic_supported: false,
+                        mx4_haptic_feature_index: None,
+                        dpi_supported: false,
+                        dpi_feature_index: None,
+                        dpi_caps: None,
+                        smartshift_supported: false,
+                        smartshift_feature_index: None,
+                        smartshift_is_enhanced: false,
+                        battery_supported: false,
+                        battery_feature_index: None,
+                        is_unified_battery: false,
+                        reprog_controls_supported: false,
+                        reprog_controls_version: 0,
+                        backlight_version: 0,
+                        reprog_controls_feature_index: None,
+                        thumbwheel_supported: false,
+                        thumbwheel_feature_index: None,
+                        controls: Vec::new(),
+                        last_receiver_error: None,
+                        unit_id: None,
+                        firmware: None,
+                        gesture_button_seen: false,
+                        gesture_raw_xy_applied: false,
+                        device_path: device_path.clone(),
+                    };
 
                 // Try HID++ validation, uses fast 200ms timeout per slot.
                 // Responsive devices reply within ~20ms; empty slots never reply.
@@ -1211,7 +1212,9 @@ impl HidppDevice {
     }
 
     fn bolt_receiver_id(device_path: &std::path::Path) -> Option<String> {
-        let hid = super::hidraw_class_dir().join(device_path.file_name()?).join("device");
+        let hid = super::hidraw_class_dir()
+            .join(device_path.file_name()?)
+            .join("device");
         let hid = hid.canonicalize().ok()?;
         Self::bolt_receiver_id_from_sysfs(&hid)
     }
@@ -1231,13 +1234,15 @@ impl HidppDevice {
     }
 
     fn bolt_receivers() -> impl Iterator<Item = (PathBuf, String)> {
-        Self::find_all_devices().into_iter().filter_map(|(path, transport)| {
-            if transport != ConnectionType::Bolt {
-                return None;
-            }
-            let id = Self::bolt_receiver_id(&path)?;
-            Some((path, id))
-        })
+        Self::find_all_devices()
+            .into_iter()
+            .filter_map(|(path, transport)| {
+                if transport != ConnectionType::Bolt {
+                    return None;
+                }
+                let id = Self::bolt_receiver_id(&path)?;
+                Some((path, id))
+            })
     }
 
     /// Physical Bolt keyboards available for explicit selection.
@@ -1264,6 +1269,7 @@ impl HidppDevice {
             == Some((1, target.wpid))
     }
 
+    /// Resolve the current receiver node and slot for the saved pairing.
     pub fn find_keyboard_target(target: &KeyboardTarget) -> Option<(PathBuf, u8)> {
         Self::bolt_receivers()
             .filter(|(_, id)| *id == target.receiver_id)
@@ -1306,10 +1312,12 @@ impl HidppDevice {
         Self::open_keyboard_for(None, None)
     }
 
+    /// Open the specified Bolt keyboard after verifying its receiver pairing.
     pub fn open_keyboard_target(target: &KeyboardTarget) -> Option<Self> {
         Self::open_keyboard_for(Some(target), None)
     }
 
+    /// Discover another HID++ keyboard, skipping this receiver slot or direct link.
     pub fn open_other_keyboard(&self) -> Option<Self> {
         Self::open_keyboard_for(None, Some((&self.device_path, self.device_index)))
     }
@@ -1334,29 +1342,38 @@ impl HidppDevice {
             let bolt_slots = (target.is_none() && connection_type == ConnectionType::Bolt)
                 .then(|| Self::pairing_table(&device_path, true))
                 .flatten()
-                .map(|devices| devices.into_iter().filter(|d| d.kind == 1).map(|d| d.slot).collect());
-            let (all_designated, designated, indices_to_try) = match (target, connection_type, bolt_slots) {
-                (Some(target), _, _) => (true, None, vec![target.slot]),
-                (None, _, Some(slots)) => (true, None, slots),
-                (None, ConnectionType::Usb | ConnectionType::Bluetooth, None) => (false, None, vec![0xFF]),
-                (None, ConnectionType::Bolt | ConnectionType::Unifying, None) => {
-                    // Ask the receiver's pairing table which slot holds a
-                    // keyboard (answers even while the keyboard sleeps) and
-                    // probe that slot first; keep the exhaustive scan as
-                    // fallback for receivers that ignore fake-arrival.
-                    let mut order: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
-                    let designated = Self::pairing_table_keyboard(
-                        &device_path,
-                        connection_type == ConnectionType::Bolt,
-                    )
-                    .or_else(|| Self::find_keyboard_index_on_receiver(&device_path));
-                    if let Some(kb) = designated {
-                        order.retain(|i| *i != kb);
-                        order.insert(0, kb);
+                .map(|devices| {
+                    devices
+                        .into_iter()
+                        .filter(|d| d.kind == 1)
+                        .map(|d| d.slot)
+                        .collect()
+                });
+            let (all_designated, designated, indices_to_try) =
+                match (target, connection_type, bolt_slots) {
+                    (Some(target), _, _) => (true, None, vec![target.slot]),
+                    (None, _, Some(slots)) => (true, None, slots),
+                    (None, ConnectionType::Usb | ConnectionType::Bluetooth, None) => {
+                        (false, None, vec![0xFF])
                     }
-                    (false, designated, order)
-                }
-            };
+                    (None, ConnectionType::Bolt | ConnectionType::Unifying, None) => {
+                        // Ask the receiver's pairing table which slot holds a
+                        // keyboard (answers even while the keyboard sleeps) and
+                        // probe that slot first; keep the exhaustive scan as
+                        // fallback for receivers that ignore fake-arrival.
+                        let mut order: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+                        let designated = Self::pairing_table_keyboard(
+                            &device_path,
+                            connection_type == ConnectionType::Bolt,
+                        )
+                        .or_else(|| Self::find_keyboard_index_on_receiver(&device_path));
+                        if let Some(kb) = designated {
+                            order.retain(|i| *i != kb);
+                            order.insert(0, kb);
+                        }
+                        (false, designated, order)
+                    }
+                };
 
             let mut device = match OpenOptions::new()
                 .read(true)
@@ -1421,7 +1438,11 @@ impl HidppDevice {
                 // first answer (hundreds of ms), and concurrent receiver
                 // traffic stretches that further. Speculative slots keep the
                 // fast budget so empty receivers stay cheap to scan.
-                let attempts = if all_designated || designated == Some(*device_index) { 100 } else { 20 };
+                let attempts = if all_designated || designated == Some(*device_index) {
+                    100
+                } else {
+                    20
+                };
                 if !hidpp.validate_hidpp20_with_attempts(attempts) {
                     continue;
                 }
@@ -3244,7 +3265,11 @@ impl HidppDevice {
     /// level, taken from what is lit now so nothing jumps).
     pub fn set_backlight_mode(&mut self, automatic: bool) -> Result<(), HapticError> {
         self.write_backlight(|s| {
-            let supported = if automatic { s.automatic_supported() } else { s.manual_supported() };
+            let supported = if automatic {
+                s.automatic_supported()
+            } else {
+                s.manual_supported()
+            };
             if !supported {
                 return Err(HapticError::NotSupported);
             }
@@ -3644,21 +3669,31 @@ mod button_divert_tests {
     fn bolt_keyboard_pairing_checks_the_configured_slot_and_wpid() {
         use std::os::unix::net::UnixStream;
 
-        let target = KeyboardTarget { receiver_id: "serial:bolt".into(), slot: 3, wpid: 0xB366 };
+        let target = KeyboardTarget {
+            receiver_id: "serial:bolt".into(),
+            slot: 3,
+            wpid: 0xB366,
+        };
         let (receiver, peer) = UnixStream::pair().unwrap();
         let mut receiver = File::from(std::os::fd::OwnedFd::from(receiver));
         let mut peer = File::from(std::os::fd::OwnedFd::from(peer));
         let mut reply = [0; 20];
         reply[..8].copy_from_slice(&[0x11, 0xff, 0x83, 0xb5, 0x53, 1, 0x66, 0xb3]);
         peer.write_all(&reply).unwrap();
-        assert!(HidppDevice::matches_keyboard_pairing(&mut receiver, &target));
+        assert!(HidppDevice::matches_keyboard_pairing(
+            &mut receiver,
+            &target
+        ));
         let mut request = [0; 7];
         peer.read_exact(&mut request).unwrap();
         assert_eq!(request, [0x10, 0xff, 0x83, 0xb5, 0x53, 0, 0]);
 
         reply[6] = 0x78; // Same slot now holds the MX Keys S (B378).
         peer.write_all(&reply).unwrap();
-        assert!(!HidppDevice::matches_keyboard_pairing(&mut receiver, &target));
+        assert!(!HidppDevice::matches_keyboard_pairing(
+            &mut receiver,
+            &target
+        ));
     }
 
     #[test]
@@ -3675,7 +3710,10 @@ mod button_divert_tests {
         assert_eq!(HidppDevice::bolt_receiver_id_from_sysfs(&before), physical);
         assert_eq!(HidppDevice::bolt_receiver_id_from_sysfs(&after), physical);
         std::fs::write(usb.join("serial"), "receiver-123\n").unwrap();
-        assert_eq!(HidppDevice::bolt_receiver_id_from_sysfs(&after).as_deref(), Some("serial:receiver-123"));
+        assert_eq!(
+            HidppDevice::bolt_receiver_id_from_sysfs(&after).as_deref(),
+            Some("serial:receiver-123")
+        );
     }
 
     #[test]

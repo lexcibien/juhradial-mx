@@ -833,8 +833,11 @@ impl GamingConfig {
 /// A keyboard paired with a specific Bolt receiver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyboardTarget {
+    /// Receiver identity derived from its USB serial or physical path.
     pub receiver_id: String,
+    /// One-based Bolt pairing slot.
     pub slot: u8,
+    /// Wireless product ID recorded by the receiver for that slot.
     pub wpid: u16,
 }
 

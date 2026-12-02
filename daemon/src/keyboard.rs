@@ -134,13 +134,18 @@ impl KeyboardManager {
         self.mark_awake();
     }
 
+    /// Whether keyboard support is enabled and the session still targets this generation.
     pub fn session_is_current(&self, generation: u64) -> bool {
         self.enabled && self.generation == generation
     }
 
+    /// Check the session generation and revalidate any explicitly selected Bolt pairing.
     pub fn session_is_paired(&self, generation: u64) -> bool {
         self.session_is_current(generation)
-            && self.target.as_ref().is_none_or(|target| HidppDevice::find_keyboard_target(target).is_some())
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|target| HidppDevice::find_keyboard_target(target).is_some())
     }
 
     /// Whether a keyboard is PAIRED to a connected receiver.
@@ -180,7 +185,9 @@ impl KeyboardManager {
             HidppDevice::find_keyboard_target(target)
         } else {
             HidppDevice::find_paired_keyboard_passive().or_else(|| {
-                announce.then(|| (0..2).find_map(|_| HidppDevice::find_paired_keyboard())).flatten()
+                announce
+                    .then(|| (0..2).find_map(|_| HidppDevice::find_paired_keyboard()))
+                    .flatten()
             })
         };
         let paired = found.is_some();
@@ -206,6 +213,7 @@ impl KeyboardManager {
         self.slot.clone()
     }
 
+    /// Receiver path and slot used by the open HID++ connection, if any.
     pub fn active_receiver_slot(&self) -> Option<(std::path::PathBuf, u8)> {
         let device = self.device.as_ref()?;
         (device.device_index() != 0xFF)
@@ -215,7 +223,9 @@ impl KeyboardManager {
     fn set_connected_device(&mut self, device: HidppDevice) {
         if self.target.is_none() {
             let previous = self.active_receiver_slot().or_else(|| self.slot.clone());
-            if previous.is_some_and(|(path, index)| path != device.device_path() || index != device.device_index()) {
+            if previous.is_some_and(|(path, index)| {
+                path != device.device_path() || index != device.device_index()
+            }) {
                 self.generation += 1;
                 crate::easy_switch::reset_keyboard(self.generation);
             }
@@ -708,7 +718,9 @@ async fn run_link_watcher_linux(config: SharedConfig, connection: zbus::Connecti
         if receiver_lost {
             if let Ok(mut keyboard) = manager().lock() {
                 if keyboard.session_is_current(generation)
-                    && keyboard.active_receiver_slot().is_none_or(|(active, slot)| active == path && slot == index)
+                    && keyboard
+                        .active_receiver_slot()
+                        .is_none_or(|(active, slot)| active == path && slot == index)
                 {
                     keyboard.reset_connection();
                 }
@@ -754,7 +766,9 @@ async fn keyboard_event(generation: u64, event: LinkEvent, connection: &zbus::Co
 
 #[cfg(target_os = "linux")]
 fn session_is_current(generation: u64) -> bool {
-    manager().lock().is_ok_and(|m| m.session_is_current(generation))
+    manager()
+        .lock()
+        .is_ok_and(|m| m.session_is_current(generation))
 }
 
 #[cfg(target_os = "linux")]
@@ -892,7 +906,9 @@ async fn announce_keyboard_battery(generation: u64, connection: &zbus::Connectio
     // is here, and deliver a switch that waited for it to wake.
     if move_together() {
         let _ = tokio::task::spawn_blocking(move || {
-            let Ok(mut keyboard) = manager().lock() else { return };
+            let Ok(mut keyboard) = manager().lock() else {
+                return;
+            };
             if !keyboard.session_is_current(generation) {
                 return;
             }
@@ -1164,7 +1180,11 @@ mod tests {
         manager.slot = Some(("/dev/hidraw1".into(), 1));
         manager.paired_cache = Some((true, std::time::Instant::now()));
 
-        config.target = Some(KeyboardTarget { receiver_id: "serial:bolt".into(), slot: 3, wpid: 0xB366 });
+        config.target = Some(KeyboardTarget {
+            receiver_id: "serial:bolt".into(),
+            slot: 3,
+            wpid: 0xB366,
+        });
         assert!(manager.apply_config(&config));
         assert!(!manager.session_is_current(old_generation));
         assert!(manager.slot.is_none());

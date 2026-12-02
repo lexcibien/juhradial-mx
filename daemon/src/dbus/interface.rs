@@ -1289,17 +1289,22 @@ impl JuhRadialService {
         if !enabled {
             return Ok((0, false));
         }
-        Ok(on_thread(|| crate::keyboard::manager().lock().ok()?.query_battery())
-            .await
-            .flatten()
-            .unwrap_or((0, false)))
+        Ok(
+            on_thread(|| crate::keyboard::manager().lock().ok()?.query_battery())
+                .await
+                .flatten()
+                .unwrap_or((0, false)),
+        )
     }
 
     /// Receiver path and slot of the current HID++ session, or empty/zero.
     #[zbus(out_args("receiver", "slot"))]
     async fn get_keyboard_active_slot(&self) -> fdo::Result<(String, u8)> {
         Ok(on_thread(|| {
-            let (path, slot) = crate::keyboard::manager().lock().ok()?.active_receiver_slot()?;
+            let (path, slot) = crate::keyboard::manager()
+                .lock()
+                .ok()?
+                .active_receiver_slot()?;
             Some((path.to_string_lossy().into_owned(), slot))
         })
         .await
@@ -1396,7 +1401,11 @@ impl JuhRadialService {
             .await
             .flatten();
         Ok(state.map_or((false, false, false), |state| {
-            (state.manual_supported(), state.level_supported, state.durations_supported)
+            (
+                state.manual_supported(),
+                state.level_supported,
+                state.durations_supported,
+            )
         }))
     }
 
